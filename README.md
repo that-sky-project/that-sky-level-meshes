@@ -94,8 +94,8 @@ python3 meshes2obj_json.py -i level.meshes -o output --split-material --use-subc
 
 **菜单方式 (选项 5)** 采用双阶段选择：
 
-1. **阶段 1** — 选择标准 OBJ（仅含几何，材质由文件名确定）
-2. **阶段 2** — 可选加入非法 OBJ（可逆 OBJ，含完整 meshes 数据）
+1. **阶段 1** — 选择标准 OBJ（仅含几何，材质由文件名确定）。**可不选，直接按 `d` 跳过**
+2. **阶段 2** — 选择非法 OBJ（可逆 OBJ，含完整 meshes 数据）。未选标准 OBJ 时自动进入此阶段
 
 非法 OBJ 即通过 `--full` 生成的可逆 OBJ，包含完整的顶点数据（4 材质槽、权重、input2-4）、分块、子区间。合并时这些数据**完整保留**，与标准 OBJ 的几何拼接为同一 meshes 文件。
 
@@ -117,18 +117,51 @@ python3 meshes2obj_json.py --multi-obj --include-full --dir /path/to/obj_files -
 | 标准 OBJ | 邻接分块算法，材质来自文件名 | 位置、法线、材质（文件名）、权重（交界处自动） |
 | 非法 OBJ (可逆) | 精确还原，直接追加 | 全部 36 字节顶点数据、分块、子区间、索引 |
 
-### 元数据继承 (LOD0/DESC/bounds)
+### 影子模式 (多可逆 OBJ 合并)
 
-当混合合并包含非法 OBJ 时，以下元数据从**第一个可逆 OBJ** 继承，保证游戏渲染正常：
+合并多个可逆 OBJ 时，选择一个作为**影子 OBJ**：
 
-| 元数据 | 说明 | 丢失后果 |
-|--------|------|---------|
-| **LOD0** | 烘焙的光照/贴图数据，可能几百字节到数 KB | **贴图渲染异常**（材质/几何正常但贴图丢失） |
-| **DESC** | NBT 格式元数据（文件名/编辑器/版本/时间戳） | 文件信息丢失 |
-| **meshopt_version** | 顶点编码版本 | 顶点解码可能出错 |
-| **bounds** | 从所有顶点实际坐标计算包围盒 | 视锥裁剪失效（旧代码用 FLT_MAX 无限大） |
+- **影子 OBJ** — 提供全部元数据（LOD0 烘焙数据 / DESC / meshopt_version），原样继承不修改
+- **其他 OBJ** — 只贡献几何（顶点材质权重 + 网格：顶点/索引/分块/子区间），LOD0/DESC 等元数据不进入合并结果
 
-纯标准 OBJ 合并时（无可逆 OBJ），LOD0 使用 17 字节默认值，DESC 新建，bounds 从顶点计算。
+| 元数据 | 来源 | 说明 |
+|--------|------|------|
+| **LOD0** | 影子 OBJ | 烘焙数据原样继承，不拼接 |
+| **DESC** | 影子 OBJ | NBT 元数据原样继承 |
+| **meshopt_version** | 影子 OBJ | 顶点编码版本 |
+| **bounds** | 固定 FLT_MAX | 匹配原项目行为 |
+| **顶点/索引/分块/子区间** | 所有 OBJ | 全部拼接，偏移自动调整 |
+
+> 菜单选 2 个以上可逆 OBJ 时会提示选择影子；CLI 用 `--shadow-index N` 指定。
+
+### chunk 包围盒自动重算
+
+合并完成后，所有 chunk 的 `min`/`max` AABB 包围盒会**从实际顶点位置重新计算**，确保视锥剔除准确。
+
+- 避免坐标变换后包围盒与顶点不匹配导致模型被错误剔除
+- 避免原始文件 chunk bounds 有误差
+- 加 0.1 余量防止浮点精度导致边界顶点被裁剪
+- 标准模式 (`multi_obj_to_meshes`) 和混合模式 (`multi_obj_to_meshes_mixed`) 均生效
+
+> 如果合并后模型从某些视角消失（但碰撞正常），说明是 chunk bounds 不准确导致视锥剔除错误，重算包围盒可修复。
+
+### 坐标偏移与缩放
+
+合并时可以对每个 OBJ 单独设置坐标变换：
+
+- **偏移** (offset X,Y,Z) — 顶点位置加上偏移量
+- **缩放** (scale) — 顶点位置乘以缩放系数
+- 公式：`new_pos = pos * scale + offset`
+
+**只影响顶点位置和 chunk 包围盒**，以下数据保持不变：法线、材质 ID、材质权重、UV 坐标 (input2/3/4)、顶点索引、三角面、子区间。
+
+**菜单方式**：选完文件后提示"是否设置坐标偏移/缩放?"，对每个 OBJ 逐一输入 offset XYZ 和 scale。
+
+**CLI 方式**（所有 OBJ 统一变换）：
+
+```bash
+python3 meshes2obj_json.py --multi-obj --include-full --offset 10,0,-5 --scale 2.0 -o merged.meshes
+```
 
 ## JSON 格式
 
@@ -445,6 +478,9 @@ python3 meshes2obj_json.py -i model.obj -o model.meshes
     --use-subchunk   配合 --split-material: 使用 subchunk 材质区间而非顶点权重
     --multi-obj      启动交互式菜单选择多个 OBJ, 合并为 meshes
     --include-full   配合 --multi-obj: 额外选择非法OBJ (可逆OBJ) 合并
+    --shadow-index N 配合 --multi-obj: 指定第N个可逆OBJ作为影子 (提供LOD0/DESC等全部元数据, 0-based, 默认0)
+    --offset X,Y,Z   所有OBJ统一坐标偏移 (如 10,0,-5). 交互模式下可逐个设置
+    --scale N        所有OBJ统一缩放系数 (如 2.0). 交互模式下可逐个设置
     --dir PATH       交互式菜单的起始目录 (配合 --multi-obj)
     --mode           显式指定转换方向: m2o / m2of / o2m / m2j / j2m
 ```

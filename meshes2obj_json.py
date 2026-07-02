@@ -958,6 +958,7 @@ class LevelMeshes:
         out.u32(self.version if self.version in SUPPORTED_VERSIONS else 0x3C)
         out.bytes(_write_toc(segments))
         out.u32(0)  # padding
+        # 原项目 that-sky-level 始终写 FLT_MAX, 游戏不依赖此值做渲染
         out.vec3((FLT_MAX, FLT_MAX, FLT_MAX))
         out.vec3((-FLT_MAX, -FLT_MAX, -FLT_MAX))
         out.bytes(content.data())
@@ -2053,13 +2054,14 @@ def obj_to_meshes(obj_text):
 # ============================================================
 #  多 OBJ -> meshes (按材质拆分输入, 交界处权重过渡)
 # ============================================================
-def parse_multi_obj(obj_paths):
+def parse_multi_obj(obj_paths, transforms=None):
     """
     解析多个 OBJ 文件, 按位置合并顶点, 计算多材质权重。
 
     顶点合并: 相同坐标 (6位精度) 的顶点合并为一个, 法线取面几何自动计算。
     权重分配: 交界处顶点按各材质面数比例分配权重 (最多 4 个材质槽)。
 
+    transforms: 可选, 与 obj_paths 一一对应的变换列表, 每项为 (offset_xyz, scale)
     返回: (vertices, faces, vertex_materials_multi)
       - vertices: list of _ObjVertex
       - faces: list of _ObjFace (material_id 来自文件名)
@@ -2072,7 +2074,7 @@ def parse_multi_obj(obj_paths):
     # 每个位置被各材质面引用的次数
     pos_mat_counts = {}  # pos_key -> {mat_id: face_count}
 
-    for obj_path in obj_paths:
+    for fi, obj_path in enumerate(obj_paths):
         mat_name = _material_from_filename(obj_path)
         mat_id = K_MATERIAL.get(mat_name, 0)
         if mat_id == 0:
@@ -2080,6 +2082,12 @@ def parse_multi_obj(obj_paths):
             continue
 
         print("  %s -> 材质 %s (ID=%d)" % (os.path.basename(obj_path), mat_name, mat_id))
+
+        # 该文件的坐标变换
+        t_offset = (0.0, 0.0, 0.0)
+        t_scale = 1.0
+        if transforms and fi < len(transforms):
+            t_offset, t_scale = transforms[fi]
 
         with open(obj_path, "r", encoding="utf-8") as f:
             obj_text = f.read()
@@ -2094,7 +2102,12 @@ def parse_multi_obj(obj_paths):
                 continue
             parts = line.split()
             if parts[0] == "v":
-                obj_positions.append((float(parts[1]), float(parts[2]), float(parts[3])))
+                px, py, pz = float(parts[1]), float(parts[2]), float(parts[3])
+                # 应用坐标变换
+                px = px * t_scale + t_offset[0]
+                py = py * t_scale + t_offset[1]
+                pz = pz * t_scale + t_offset[2]
+                obj_positions.append((px, py, pz))
             elif parts[0] == "f":
                 idxs = []
                 for p in parts[1:]:
@@ -2187,13 +2200,30 @@ def parse_multi_obj(obj_paths):
     return vertices, faces, vertex_materials_multi
 
 
-def multi_obj_to_meshes(obj_paths):
-    """多 OBJ 文件 -> LevelMeshes 对象 (按材质名确定材质, 交界处权重过渡)。"""
+def multi_obj_to_meshes(obj_paths, transforms=None):
+    """多 OBJ 文件 -> LevelMeshes 对象 (按材质名确定材质, 交界处权重过渡)。
+    transforms: 可选, 与 obj_paths 一一对应的变换列表, 每项为 (offset_xyz, scale)
+    """
     print("\n正在解析多 OBJ 文件...")
-    vertices, faces, vertex_materials_multi = parse_multi_obj(obj_paths)
+    vertices, faces, vertex_materials_multi = parse_multi_obj(obj_paths, transforms=transforms)
 
     print("\n正在执行邻接分块...")
     geo = obj_to_geo(vertices, faces, vertex_materials_multi)
+
+    # 重新计算所有 chunk 的 min/max 包围盒, 确保视锥剔除准确
+    if geo.vertices and geo.chunks:
+        for c in geo.chunks:
+            vs = c.vtx_start
+            ve = vs + c.vtx_count
+            if ve > geo.vertex_count:
+                ve = geo.vertex_count
+            if vs >= ve:
+                continue
+            xs = [geo.vertices[j].pos[0] for j in range(vs, ve)]
+            ys = [geo.vertices[j].pos[1] for j in range(vs, ve)]
+            zs = [geo.vertices[j].pos[2] for j in range(vs, ve)]
+            c.min = (min(xs) - 0.1, min(ys) - 0.1, min(zs) - 0.1)
+            c.max = (max(xs) + 0.1, max(ys) + 0.1, max(zs) + 0.1)
 
     m = LevelMeshes()
     m.version = 0x3C
@@ -2213,17 +2243,53 @@ def multi_obj_to_meshes(obj_paths):
     return m
 
 
-def multi_obj_to_meshes_mixed(standard_paths, full_paths):
+def _apply_transform(geo, offset, scale):
+    """对 geo 的顶点位置和 chunk 包围盒应用偏移+缩放。
+    new_pos = pos * scale + offset
+    只改 pos 和 chunk min/max, 其他字段 (normal/material/weights/input2-4/索引/子区间) 不变。
+    """
+    if not geo or not geo.vertices:
+        return geo
+    ox, oy, oz = offset
+    for v in geo.vertices:
+        raw = bytearray(v.raw)
+        px, py, pz = struct.unpack_from("<fff", raw, 0)
+        struct.pack_into("<fff", raw, 0,
+                         px * scale + ox,
+                         py * scale + oy,
+                         pz * scale + oz)
+        v.raw = bytes(raw)
+        v.pos = (px * scale + ox, py * scale + oy, pz * scale + oz)
+    for c in geo.chunks:
+        if c.min and len(c.min) == 3:
+            c.min = (c.min[0] * scale + ox,
+                     c.min[1] * scale + oy,
+                     c.min[2] * scale + oz)
+        if c.max and len(c.max) == 3:
+            c.max = (c.max[0] * scale + ox,
+                     c.max[1] * scale + oy,
+                     c.max[2] * scale + oz)
+    return geo
+
+
+def multi_obj_to_meshes_mixed(standard_paths, full_paths, shadow_index=0,
+                              standard_transforms=None, full_transforms=None):
     """合并标准 OBJ + 可逆 OBJ (非法OBJ) → LevelMeshes 对象。
 
-    - 标准 OBJ: 通过 parse_multi_obj + obj_to_geo 处理 (邻接分块, 材质来自文件名)
-    - 可逆 OBJ: 通过 obj_to_meshes_full 精确还原 (保留全部顶点数据/分块/子区间)
-    - 两类几何直接拼接: 顶点/索引/分块/子区间依次追加, 偏移量自动调整
-    - LOD0/DESC/meshopt_version 从第一个可逆 OBJ 继承 (保留烘焙贴图/光照数据)
-    - bounds 从所有顶点实际坐标计算
+    影子模式:
+    - 选一个可逆 OBJ 作为"影子", 它提供全部元数据 (LOD0/DESC/meshopt_version/bounds)
+    - 其他可逆 OBJ 只贡献几何 (顶点材质权重 + 网格), 不贡献 LOD0/DESC
+    - 标准 OBJ 通过邻接分块处理, 材质来自文件名
+
+    坐标变换:
+    - 每个 OBJ 可指定 offset (x,y,z) 和 scale, 对顶点位置和 chunk bounds 应用 new_pos = pos*scale + offset
+    - 只影响位置, normal/material/weights/UV/索引/子区间不变
 
     standard_paths: 标准 OBJ 文件路径列表 (可空)
     full_paths: 可逆 OBJ 文件路径列表 (可空)
+    shadow_index: 哪个可逆 OBJ 作为影子 (0-based, 默认 0=第一个)
+    standard_transforms: 标准 OBJ 的变换列表, 每项为 (offset_xyz, scale), 与 standard_paths 一一对应
+    full_transforms: 可逆 OBJ 的变换列表, 每项为 (offset_xyz, scale), 与 full_paths 一一对应
     """
     if not standard_paths and not full_paths:
         raise ValueError("未提供任何 OBJ 文件")
@@ -2235,15 +2301,17 @@ def multi_obj_to_meshes_mixed(standard_paths, full_paths):
     terrain_chunk_count = 0
     cloud_chunk_count = 0
 
-    # 从可逆 OBJ 继承的元数据 (LOD0/DESC/meshopt_version)
-    inherited_lod_raw = None
-    inherited_desc_raw = None
-    inherited_meshopt_version = 0
+    # 影子 OBJ 的元数据 (LOD0/DESC/meshopt_version 全部来自影子)
+    shadow_lod_raw = None
+    shadow_desc_raw = None
+    shadow_meshopt_version = 0
+    shadow_bounds_max = None
+    shadow_bounds_min = None
 
     # ---- 1. 处理标准 OBJ ----
     if standard_paths:
         print("\n--- 处理标准 OBJ (%d 个) ---" % len(standard_paths))
-        vertices, faces, vertex_materials_multi = parse_multi_obj(standard_paths)
+        vertices, faces, vertex_materials_multi = parse_multi_obj(standard_paths, transforms=standard_transforms)
         print("\n正在执行邻接分块...")
         geo_std = obj_to_geo(vertices, faces, vertex_materials_multi)
 
@@ -2270,23 +2338,45 @@ def multi_obj_to_meshes_mixed(standard_paths, full_paths):
             print("  跳过: 无几何数据")
             continue
 
-        # 第一个可逆 OBJ: 继承 LOD0/DESC/meshopt_version
-        if inherited_lod_raw is None:
-            inherited_lod_raw = meshes.lod_raw
-            inherited_desc_raw = meshes.desc_raw
-            inherited_meshopt_version = getattr(geo, 'meshopt_version', 0)
-            if inherited_lod_raw and len(inherited_lod_raw) > len(LOD0_FIXED_BYTES):
-                print("  继承 LOD0: %d 字节 (含烘焙贴图/光照数据)" % len(inherited_lod_raw))
+        # 应用坐标变换 (偏移+缩放)
+        if full_transforms and i < len(full_transforms):
+            t_offset, t_scale = full_transforms[i]
+            if t_offset != (0.0, 0.0, 0.0) or t_scale != 1.0:
+                _apply_transform(geo, t_offset, t_scale)
+                print("  坐标变换: offset=(%.2f,%.2f,%.2f) scale=%.4f" % (
+                    t_offset[0], t_offset[1], t_offset[2], t_scale))
+
+        is_shadow = (i == shadow_index)
+        if is_shadow:
+            # 影子 OBJ: 提供全部元数据
+            shadow_lod_raw = meshes.lod_raw
+            shadow_desc_raw = meshes.desc_raw
+            shadow_meshopt_version = getattr(geo, 'meshopt_version', 0)
+            shadow_bounds_max = meshes.max_pos
+            shadow_bounds_min = meshes.min_pos
+            lod_len = len(meshes.lod_raw) if meshes.lod_raw else 0
+            print("  [影子] 提供全部元数据:")
+            if lod_len > len(LOD0_FIXED_BYTES):
+                print("    LOD0: %d 字节 (含烘焙数据)" % lod_len)
             else:
-                print("  继承 LOD0: %d 字节 (默认)" % len(inherited_lod_raw) if inherited_lod_raw else "  LOD0: 无")
-            if inherited_desc_raw:
-                print("  继承 DESC: %d 字节" % len(inherited_desc_raw))
+                print("    LOD0: %d 字节 (默认)" % lod_len)
+            if shadow_desc_raw:
+                di = meshes.desc if meshes.desc else {}
+                print("    DESC: fileName=%s, timeStamp=%d" % (
+                    di.get("fileName", ""), di.get("timeStamp", 0)))
+            print("    meshopt_version: %d" % shadow_meshopt_version)
+        else:
+            # 非影子 OBJ: 只贡献几何
+            mv = getattr(geo, 'meshopt_version', 0)
+            if mv != shadow_meshopt_version:
+                print("  警告: meshopt_version 不一致 (影子=%d, 此OBJ=%d)" % (
+                    shadow_meshopt_version, mv))
 
         vtx_offset = len(all_vertices)
         idx_offset = len(all_indices)
         sub_offset = len(all_subchunks)
 
-        # 顶点直接追加 (保留完整 36 字节原始数据)
+        # 顶点直接追加 (保留完整 36 字节原始数据, 含材质权重)
         all_vertices.extend(geo.vertices)
 
         # 索引直接追加 (local_indices 相对于各 chunk 的 vtx_start, 无需偏移)
@@ -2312,10 +2402,10 @@ def multi_obj_to_meshes_mixed(standard_paths, full_paths):
         # 子区间直接追加
         all_subchunks.extend(geo.subchunks)
 
-        print("  可逆 OBJ: %d 顶点, %d 索引, %d 分块 (%d 地形 + %d 云)" % (
-            geo.vertex_count, geo.index_count,
-            geo.chunk_count + geo.cloud_chunk_count,
-            geo.chunk_count, geo.cloud_chunk_count))
+        label = " [影子]" if is_shadow else ""
+        print("  可逆 OBJ%s: %d 顶点, %d 索引, %d 分块" % (
+            label, geo.vertex_count, geo.index_count,
+            geo.chunk_count + geo.cloud_chunk_count))
 
     # ---- 3. 构建合并后的 geo ----
     geo = LevelGeo()
@@ -2328,21 +2418,7 @@ def multi_obj_to_meshes_mixed(standard_paths, full_paths):
     geo.cloud_chunk_count = cloud_chunk_count
     geo.subchunks = all_subchunks
     geo.subchunk_count = len(all_subchunks)
-    geo.meshopt_version = inherited_meshopt_version
-
-    # ---- 4. 计算实际包围盒 (从所有顶点位置) ----
-    if all_vertices:
-        min_x = min(v.pos[0] for v in all_vertices)
-        min_y = min(v.pos[1] for v in all_vertices)
-        min_z = min(v.pos[2] for v in all_vertices)
-        max_x = max(v.pos[0] for v in all_vertices)
-        max_y = max(v.pos[1] for v in all_vertices)
-        max_z = max(v.pos[2] for v in all_vertices)
-        computed_max = (max_x, max_y, max_z)
-        computed_min = (min_x, min_y, min_z)
-    else:
-        computed_max = (FLT_MAX, FLT_MAX, FLT_MAX)
-        computed_min = (-FLT_MAX, -FLT_MAX, -FLT_MAX)
+    geo.meshopt_version = shadow_meshopt_version
 
     print("\n=== 合并结果 ===")
     print("  总计: %d 顶点, %d 索引, %d 分块 (%d 地形 + %d 云), %d 子区间" % (
@@ -2350,25 +2426,38 @@ def multi_obj_to_meshes_mixed(standard_paths, full_paths):
         terrain_chunk_count + cloud_chunk_count,
         terrain_chunk_count, cloud_chunk_count,
         geo.subchunk_count))
-    print("  包围盒: min=(%.1f, %.1f, %.1f) max=(%.1f, %.1f, %.1f)" % (
-        computed_min[0], computed_min[1], computed_min[2],
-        computed_max[0], computed_max[1], computed_max[2]))
-    print("  meshopt_version: %d" % inherited_meshopt_version)
-    if inherited_lod_raw:
-        print("  LOD0: %d 字节 %s" % (
-            len(inherited_lod_raw),
-            "(含烘焙数据)" if len(inherited_lod_raw) > len(LOD0_FIXED_BYTES) else "(默认)"))
+    print("  meshopt_version: %d (来自影子)" % shadow_meshopt_version)
 
-    # ---- 5. 构建 LevelMeshes ----
+    # ---- 3.5 重新计算所有 chunk 的 min/max 包围盒 ----
+    # 从实际顶点位置计算 AABB, 确保视锥剔除准确
+    # (原始 chunk min/max 可能在合并/变换后不准确)
+    if geo.vertices and geo.chunks:
+        for c in geo.chunks:
+            vs = c.vtx_start
+            ve = vs + c.vtx_count
+            if ve > geo.vertex_count:
+                ve = geo.vertex_count
+            if vs >= ve:
+                continue
+            xs = [geo.vertices[j].pos[0] for j in range(vs, ve)]
+            ys = [geo.vertices[j].pos[1] for j in range(vs, ve)]
+            zs = [geo.vertices[j].pos[2] for j in range(vs, ve)]
+            c.min = (min(xs) - 0.1, min(ys) - 0.1, min(zs) - 0.1)
+            c.max = (max(xs) + 0.1, max(ys) + 0.1, max(zs) + 0.1)
+        print("  chunk 包围盒: 已从顶点重新计算")
+
+    # ---- 4. 构建 LevelMeshes ----
     m = LevelMeshes()
     m.version = 0x3C
-    m.max_pos = computed_max
-    m.min_pos = computed_min
+    # bounds: 原项目始终写 FLT_MAX
+    m.max_pos = (FLT_MAX, FLT_MAX, FLT_MAX)
+    m.min_pos = (-FLT_MAX, -FLT_MAX, -FLT_MAX)
 
-    # DESC: 优先从可逆 OBJ 继承, 否则新建
-    if inherited_desc_raw is not None:
-        m.desc_raw = inherited_desc_raw
-        m.desc = _parse_desc(inherited_desc_raw) if inherited_desc_raw else None
+    # DESC: 从影子继承
+    if shadow_desc_raw is not None:
+        m.desc_raw = shadow_desc_raw
+        m.desc = _parse_desc(shadow_desc_raw) if shadow_desc_raw else None
+        print("  DESC: 从影子继承")
     else:
         m.desc = {
             "timeStamp": int(time.time()),
@@ -2378,9 +2467,20 @@ def multi_obj_to_meshes_mixed(standard_paths, full_paths):
             "engineVersion": [0, 32, 2],
         }
         m.desc_raw = _nbt_write_desc(m.desc)
+        print("  DESC: 默认 (无可逆OBJ)")
 
-    # LOD0: 优先从可逆 OBJ 继承 (含烘焙贴图/光照数据), 否则用默认值
-    m.lod_raw = inherited_lod_raw if inherited_lod_raw else LOD0_FIXED_BYTES
+    # LOD0: 从影子继承 (不拼接)
+    if shadow_lod_raw is not None:
+        m.lod_raw = shadow_lod_raw
+        lod_len = len(shadow_lod_raw)
+        if lod_len > len(LOD0_FIXED_BYTES):
+            print("  LOD0: %d 字节 (从影子继承, 含烘焙数据)" % lod_len)
+        else:
+            print("  LOD0: %d 字节 (从影子继承, 默认)" % lod_len)
+    else:
+        m.lod_raw = LOD0_FIXED_BYTES
+        print("  LOD0: 17 字节 (默认, 无可逆OBJ)")
+
     m.geo = geo
     m.toc = None
     return m
@@ -2774,7 +2874,7 @@ def _detect_mode(input_path, output_path, explicit_mode=None):
 # ============================================================
 #  交互式 OBJ 选择菜单
 # ============================================================
-def _interactive_obj_selector(start_dir=None, reversible_only=False):
+def _interactive_obj_selector(start_dir=None, reversible_only=False, allow_empty=False):
     """
     交互式目录浏览 + OBJ 文件选择菜单。
     用户通过序号选择多个 .obj 文件。
@@ -2872,8 +2972,8 @@ def _interactive_obj_selector(start_dir=None, reversible_only=False):
 
         # 完成
         if choice == "d":
-            if not selected:
-                print("还未选择任何文件!")
+            if not selected and not allow_empty:
+                print("还未选择任何文件! (或按 q 取消)")
                 continue
             return selected
 
@@ -3079,40 +3179,61 @@ def interactive_menu():
             if not start_dir:
                 continue
 
-            # ---- 阶段1: 选择标准 OBJ ----
+            # ---- 阶段1: 选择标准 OBJ (可不选, 直接跳过) ----
             print("\n" + "=" * 60)
-            print("阶段 1/2: 选择标准 OBJ (材质由文件名确定)")
+            print("阶段 1/2: 选择标准 OBJ (可不选, 直接按 d 跳过)")
             print("=" * 60)
-            standard_paths = _interactive_obj_selector(start_dir, reversible_only=False)
+            standard_paths = _interactive_obj_selector(start_dir, reversible_only=False, allow_empty=True)
 
             if standard_paths is None:
                 print("已取消")
                 continue
 
-            # ---- 阶段2: 选择可逆 OBJ (非法OBJ, 可选) ----
-            full_paths = []
-            print("\n" + "=" * 60)
-            print("阶段 2/2: 是否加入非法OBJ (可逆OBJ, 含完整meshes数据)?")
-            print("=" * 60)
-            try:
-                add_full = input("加入非法OBJ? (y/N): ").strip().lower()
-            except (EOFError, KeyboardInterrupt):
-                print("\n已取消")
-                continue
+            if not standard_paths:
+                print("未选择标准 OBJ, 直接进入非法OBJ选择")
 
-            if add_full == "y":
+            # ---- 阶段2: 选择可逆 OBJ (非法OBJ) ----
+            full_paths = []
+            if not standard_paths:
+                # 没选标准OBJ, 非法OBJ必须选
+                print("\n" + "=" * 60)
+                print("阶段 2/2: 选择非法OBJ (可逆OBJ, 含完整meshes数据)")
+                print("=" * 60)
                 full_start_dir = _prompt_path(
                     "非法OBJ 起始目录 (回车=同上)", default=start_dir)
                 if not full_start_dir:
                     continue
-                print("\n" + "=" * 60)
-                print("选择非法OBJ (可逆OBJ, 仅显示含 @MESHES_META 的文件)")
-                print("=" * 60)
                 full_paths = _interactive_obj_selector(full_start_dir, reversible_only=True)
-
                 if full_paths is None:
                     print("已取消")
                     continue
+                if not full_paths:
+                    print("未选择任何文件")
+                    continue
+            else:
+                # 选了标准OBJ, 非法OBJ可选
+                print("\n" + "=" * 60)
+                print("阶段 2/2: 是否加入非法OBJ (可逆OBJ, 含完整meshes数据)?")
+                print("=" * 60)
+                try:
+                    add_full = input("加入非法OBJ? (y/N): ").strip().lower()
+                except (EOFError, KeyboardInterrupt):
+                    print("\n已取消")
+                    continue
+
+                if add_full == "y":
+                    full_start_dir = _prompt_path(
+                        "非法OBJ 起始目录 (回车=同上)", default=start_dir)
+                    if not full_start_dir:
+                        continue
+                    print("\n" + "=" * 60)
+                    print("选择非法OBJ (可逆OBJ, 仅显示含 @MESHES_META 的文件)")
+                    print("=" * 60)
+                    full_paths = _interactive_obj_selector(full_start_dir, reversible_only=True)
+
+                    if full_paths is None:
+                        print("已取消")
+                        continue
 
             if not standard_paths and not full_paths:
                 print("未选择任何文件")
@@ -3123,6 +3244,78 @@ def interactive_menu():
                 continue
             if not outp.endswith(".meshes"):
                 outp += ".meshes"
+
+            # ---- 坐标变换 (偏移+缩放) ----
+            standard_transforms = None
+            full_transforms = None
+            try:
+                do_transform = input("\n是否设置坐标偏移/缩放? (y/N): ").strip().lower()
+            except (EOFError, KeyboardInterrupt):
+                print("\n已取消")
+                continue
+            if do_transform == "y":
+                standard_transforms = []
+                for p in (standard_paths or []):
+                    print("\n  %s:" % os.path.basename(p))
+                    try:
+                        ox = float(input("    偏移 X (回车=0): ").strip() or "0")
+                        oy = float(input("    偏移 Y (回车=0): ").strip() or "0")
+                        oz = float(input("    偏移 Z (回车=0): ").strip() or "0")
+                        sc = float(input("    缩放 (回车=1): ").strip() or "1")
+                    except (ValueError, EOFError, KeyboardInterrupt):
+                        print("    无效输入, 跳过变换")
+                        ox, oy, oz, sc = 0.0, 0.0, 0.0, 1.0
+                    standard_transforms.append(((ox, oy, oz), sc))
+                    print("    -> offset=(%.2f, %.2f, %.2f) scale=%.4f" % (ox, oy, oz, sc))
+
+                full_transforms = []
+                for p in (full_paths or []):
+                    print("\n  %s:" % os.path.basename(p))
+                    try:
+                        ox = float(input("    偏移 X (回车=0): ").strip() or "0")
+                        oy = float(input("    偏移 Y (回车=0): ").strip() or "0")
+                        oz = float(input("    偏移 Z (回车=0): ").strip() or "0")
+                        sc = float(input("    缩放 (回车=1): ").strip() or "1")
+                    except (ValueError, EOFError, KeyboardInterrupt):
+                        print("    无效输入, 跳过变换")
+                        ox, oy, oz, sc = 0.0, 0.0, 0.0, 1.0
+                    full_transforms.append(((ox, oy, oz), sc))
+                    print("    -> offset=(%.2f, %.2f, %.2f) scale=%.4f" % (ox, oy, oz, sc))
+
+            # ---- 影子 OBJ 选择 (多个可逆OBJ时) ----
+            shadow_index = 0
+            if len(full_paths) > 1:
+                print("\n" + "=" * 60)
+                print("选择影子 OBJ (提供 LOD0/DESC/meshopt_version 等全部元数据)")
+                print("其他可逆 OBJ 只贡献几何 (顶点材质权重 + 网格)")
+                print("=" * 60)
+                for i, fp in enumerate(full_paths):
+                    try:
+                        with open(fp, "r", encoding="utf-8") as f:
+                            obj_text = f.read()
+                        tmp_m = obj_to_meshes_full(obj_text)
+                        di = tmp_m.desc if tmp_m.desc else {}
+                        fn = di.get("fileName", "")
+                        ts = di.get("timeStamp", 0)
+                        lod_len = len(tmp_m.lod_raw) if tmp_m.lod_raw else 0
+                        baking = "含烘焙数据" if lod_len > len(LOD0_FIXED_BYTES) else "默认LOD0"
+                        print("  %d. %s  (fileName=%s, %s, %s)" % (
+                            i, os.path.basename(fp), fn, baking,
+                            "LOD0=%d字节" % lod_len))
+                    except Exception:
+                        print("  %d. %s  (无法读取)" % (i, os.path.basename(fp)))
+                print("  (回车=默认第0个)")
+                try:
+                    shadow_choice = input("影子 OBJ 序号: ").strip()
+                except (EOFError, KeyboardInterrupt):
+                    print("\n已取消")
+                    continue
+                if shadow_choice:
+                    try:
+                        shadow_index = int(shadow_choice)
+                    except ValueError:
+                        print("无效输入, 使用默认 0")
+                        shadow_index = 0
 
             # ---- 确认 ----
             print("\n" + "=" * 60)
@@ -3136,6 +3329,9 @@ def interactive_menu():
                 print("  [非法OBJ] %d 个:" % len(full_paths))
                 for p in full_paths:
                     print("    %s" % os.path.basename(p))
+            if full_paths and len(full_paths) > 1:
+                print("  影子OBJ: 可逆OBJ #%d (%s)" % (
+                    shadow_index, os.path.basename(full_paths[shadow_index])))
             print("输出: %s" % outp)
             try:
                 confirm = input("\n确认转换? (回车=继续, q=取消): ").strip().lower()
@@ -3148,11 +3344,14 @@ def interactive_menu():
 
             try:
                 if full_paths:
-                    # 混合模式: 标准 + 非法
-                    meshes = multi_obj_to_meshes_mixed(standard_paths, full_paths)
+                    # 混合模式: 标准 + 非法 (影子模式)
+                    meshes = multi_obj_to_meshes_mixed(standard_paths, full_paths,
+                                                        shadow_index=shadow_index,
+                                                        standard_transforms=standard_transforms,
+                                                        full_transforms=full_transforms)
                 else:
-                    # 纯标准模式 (兼容原有行为)
-                    meshes = multi_obj_to_meshes(standard_paths)
+                    # 纯标准模式 (兼容原有行为, 支持坐标变换)
+                    meshes = multi_obj_to_meshes(standard_paths, transforms=standard_transforms)
                 data = meshes.to_file_buffer()
                 with open(outp, "wb") as f:
                     f.write(data)
@@ -3234,6 +3433,12 @@ def main(argv=None):
                         help="多 OBJ -> meshes: 启动交互式菜单选择 OBJ (以文件名确定材质, 交界处权重过渡)")
     parser.add_argument("--include-full", action="store_true",
                         help="配合 --multi-obj: 额外选择可逆OBJ (非法OBJ, 含完整meshes数据) 合并")
+    parser.add_argument("--shadow-index", type=int, default=0,
+                        help="配合 --multi-obj: 指定哪个可逆OBJ作为影子 (提供LOD0/DESC等全部元数据, 0-based, 默认0)")
+    parser.add_argument("--offset", metavar="X,Y,Z", default=None,
+                        help="所有OBJ统一坐标偏移, 逗号分隔 (如 10,0,-5). 交互模式下可逐个设置")
+    parser.add_argument("--scale", type=float, default=None,
+                        help="所有OBJ统一缩放系数 (如 2.0). 交互模式下可逐个设置")
     parser.add_argument("--dir", metavar="PATH", help="交互式菜单的起始目录 (配合 --multi-obj)")
     parser.add_argument("--mode", choices=["m2o", "m2of", "o2m", "m2j", "j2m"],
                         help="显式指定转换方向: m2o=meshes->obj(标准), m2of=meshes->obj(可逆), "
@@ -3247,19 +3452,23 @@ def main(argv=None):
 
     # --multi-obj 模式 (交互式多 OBJ -> meshes, 可选加入非法OBJ)
     if args.multi_obj:
-        # ---- 阶段1: 选择标准 OBJ ----
+        # ---- 阶段1: 选择标准 OBJ (可不选, 直接跳过) ----
         print("=" * 60)
-        print("阶段 1/2: 选择标准 OBJ (材质由文件名确定)")
+        print("阶段 1/2: 选择标准 OBJ (可不选, 直接按 d 跳过)")
         print("=" * 60)
 
-        standard_paths = _interactive_obj_selector(args.dir, reversible_only=False)
+        standard_paths = _interactive_obj_selector(args.dir, reversible_only=False, allow_empty=True)
         if standard_paths is None:
             print("已取消, 退出")
             return 0
 
-        # ---- 阶段2: 选择可逆 OBJ (非法OBJ, 可选) ----
+        if not standard_paths:
+            print("未选择标准 OBJ, 直接进入非法OBJ选择")
+
+        # ---- 阶段2: 选择可逆 OBJ (非法OBJ) ----
         full_paths = []
-        if args.include_full:
+        if not standard_paths or args.include_full:
+            # 没选标准OBJ时必须选非法OBJ; 选了标准OBJ时用 --include-full 控制
             print("\n" + "=" * 60)
             print("阶段 2/2: 选择非法OBJ (可逆OBJ, 含完整meshes数据)")
             print("=" * 60)
@@ -3267,6 +3476,9 @@ def main(argv=None):
             full_paths = _interactive_obj_selector(args.dir, reversible_only=True)
             if full_paths is None:
                 print("已取消, 退出")
+                return 0
+            if not full_paths and not standard_paths:
+                print("未选择任何文件, 退出")
                 return 0
 
         if not standard_paths and not full_paths:
@@ -3287,6 +3499,31 @@ def main(argv=None):
         if not out_path.endswith(".meshes"):
             out_path += ".meshes"
 
+        # 坐标变换 (CLI: --offset/--scale 对所有OBJ统一应用)
+        cli_offset = None
+        cli_scale = None
+        if args.offset:
+            try:
+                parts = args.offset.split(",")
+                cli_offset = (float(parts[0]), float(parts[1]), float(parts[2]))
+            except (ValueError, IndexError):
+                print("错误: --offset 格式应为 X,Y,Z")
+                return 1
+        if args.scale is not None:
+            cli_scale = args.scale
+
+        # 构建变换列表
+        std_transforms = None
+        full_transforms = None
+        if cli_offset is not None or cli_scale is not None:
+            off = cli_offset if cli_offset else (0.0, 0.0, 0.0)
+            sc = cli_scale if cli_scale else 1.0
+            if standard_paths:
+                std_transforms = [(off, sc)] * len(standard_paths)
+            if full_paths:
+                full_transforms = [(off, sc)] * len(full_paths)
+            print("  坐标变换: offset=%s scale=%s" % (off, sc))
+
         # 确认
         print("\n" + "=" * 60)
         print("已选文件:")
@@ -3299,6 +3536,8 @@ def main(argv=None):
             print("  [非法OBJ] %d 个:" % len(full_paths))
             for p in full_paths:
                 print("    %s" % os.path.basename(p))
+            if len(full_paths) > 1:
+                print("  影子OBJ: 可逆OBJ #%d (--shadow-index)" % args.shadow_index)
         print("输出: %s" % out_path)
         try:
             confirm = input("\n确认转换? (回车=继续, q=取消): ").strip().lower()
@@ -3311,9 +3550,12 @@ def main(argv=None):
 
         try:
             if full_paths:
-                meshes = multi_obj_to_meshes_mixed(standard_paths, full_paths)
+                meshes = multi_obj_to_meshes_mixed(standard_paths, full_paths,
+                                                    shadow_index=args.shadow_index,
+                                                    standard_transforms=std_transforms,
+                                                    full_transforms=full_transforms)
             else:
-                meshes = multi_obj_to_meshes(standard_paths)
+                meshes = multi_obj_to_meshes(standard_paths, transforms=std_transforms)
             data = meshes.to_file_buffer()
             with open(out_path, "wb") as f:
                 f.write(data)
