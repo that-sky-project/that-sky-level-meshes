@@ -1,6 +1,6 @@
 # meshes2obj_json
 
-0x3c&0x3d
+0x3c
 That Sky Level `.meshes` 网格文件的纯 Python 转换器，支持可逆 OBJ 转换、交互式菜单，零依赖，可在 Termux 等移动环境直接运行。
 
 县小威移植 [that-sky-project/that-sky-level](https://github.com/that-sky-project/that-sky-level)，meshopt 顶点编解码器用纯 Python 重写，无需任何原生模块。
